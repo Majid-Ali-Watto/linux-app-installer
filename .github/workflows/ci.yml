@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  LAI_THROWAWAY: "1"  # the runners are deleted afterwards, so the tests may install real software
+
+jobs:
+  unit:
+    name: Unit tests and lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q binutils bubblewrap desktop-file-utils
+      - run: make test PYTHON=/usr/bin/python3
+      - run: pipx run ruff check --select F,E9 .
+      - run: desktop-file-validate packaging/deb/*.desktop
+
+  window:
+    name: Window
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - &no-password
+        name: Administrator steps without a password prompt
+        run: |
+          sudo apt-get update -q
+          printf '#!/bin/sh\nexec sudo -n "$@"\n' | sudo tee /usr/local/bin/pkexec > /dev/null
+          sudo chmod +x /usr/local/bin/pkexec
+      - run: sudo apt-get install -y -q python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 xvfb dbus-x11 imagemagick adwaita-icon-theme
+      - run: |
+          mkdir shots
+          dbus-run-session xvfb-run -s "-screen 0 800x760x24" /usr/bin/python3 tests/ui_smoke.py shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots
+
+  real:
+    name: Real install, ${{ matrix.kind }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: deb archive appimage
+          - kind: rpm
+            packages: rpm
+          - kind: snap
+          - kind: flatpak
+            packages: flatpak
+          - kind: docker
+          - kind: disk
+            packages: xvfb dbus-x11 gnome-disk-utility
+            display: dbus-run-session xvfb-run
+    steps:
+      - uses: actions/checkout@v4
+      - *no-password
+      - if: matrix.packages
+        run: sudo apt-get install -y -q ${{ matrix.packages }}
+      - run: ${{ matrix.display }} /usr/bin/python3 tests/real_installs.py ${{ matrix.kind }}
+
+  fedora:
+    name: Real install, rpm on Fedora
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          dnf install -y -q rpm-build python3
+          printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/pkexec
+          chmod +x /usr/local/bin/pkexec
+      - run: python3 tests/real_installs.py rpm
+
+  package:
+    name: Build the .deb
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make deb
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ./dist/*.deb && test -x /usr/bin/linux-app-installer
+      - run: cd dist && sha256sum *.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist
+          if-no-files-found: error

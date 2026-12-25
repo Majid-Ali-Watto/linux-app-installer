@@ -1,62 +1,30 @@
-"""The window: choose a file or search a name, pick a method, watch it run, remove it later."""
-import os
+"""The window: choose files, a link or a name, pick a method, and install."""
 import re
-import shlex
-import signal
-import subprocess
-import threading
 from pathlib import Path
 
-import gi
+from . import VERSION, apps, batch, contents, detect, download, history, methods, stores, verify
+from .installed import InstalledTab, open_app
+from .runpage import RunPage
+from .ui import (CSS, Adw, Gio, GLib, Gtk, button, clamp, command_text, esc, in_background, notice, page, text_view,
+                 vbox)
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+import gi  # noqa: E402
 
-from . import VERSION, detect, history, methods, stores  # noqa: E402
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk  # noqa: E402
 
 APP_ID = "org.linuxappinstaller.App"
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-CSS = """
-.drop-zone { border: 2px dashed alpha(currentColor, 0.25); border-radius: 18px; padding: 36px 24px; }
-.drop-zone:drop(active) { border-color: @accent_color; background: alpha(@accent_bg_color, 0.12); }
-.recommended { background: alpha(@success_bg_color, 0.2); color: @success_color;
-               border-radius: 99px; padding: 2px 10px; font-size: 0.8em; font-weight: bold; }
-.command { font-family: monospace; font-size: 0.9em; padding: 12px; }
-.log { font-size: 0.9em; }
-"""
+LINK = re.compile(r"https?://|(www\.)?github\.com/", re.I)
 
 
-def esc(text):
-    return GLib.markup_escape_text(str(text))
-
-
-def in_background(work, done):
-    """Run work() in a thread, then done(result, error) in the interface."""
-    def run():
-        try:
-            result, error = work(), None
-        except Exception as problem:  # shown to the user by done()
-            result, error = None, problem
-        GLib.idle_add(done, result, error)
-    threading.Thread(target=run, daemon=True).start()
-
-
-def clamp(child, top=24):
-    box = Adw.Clamp(child=child, maximum_size=720, margin_top=top, margin_bottom=24, margin_start=16, margin_end=16)
-    return Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-
-
-def page(title, content, header=None):
-    view = Adw.ToolbarView(content=content)
-    view.add_top_bar(header or Adw.HeaderBar())
-    return Adw.NavigationPage(title=title, child=view)
+def downloads_folder():
+    return GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or str(Path.home())
 
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Linux App Installer", default_width=760, default_height=720)
-        self.running = None
+        self.running = None      # the RunPage or download in progress
         self.busy = False
         self.nav = Adw.NavigationView()
         self.toasts = Adw.ToastOverlay(child=self.nav)
@@ -76,12 +44,16 @@ class Window(Adw.ApplicationWindow):
 
     def home(self):
         self.stack = Adw.ViewStack()
+        self.installed = InstalledTab(self)
         self.stack.add_titled_with_icon(self.install_tab(), "install", "Install", "folder-download-symbolic")
-        self.stack.add_titled_with_icon(self.installed_tab(), "installed", "Installed", "view-list-symbolic")
+        self.stack.add_titled_with_icon(self.installed, "installed", "Installed", "view-list-symbolic")
+        self.stack.connect("notify::visible-child-name", lambda *_: self.stack.get_visible_child_name() == "installed"
+                           and self.installed.check_updates())
         header = Adw.HeaderBar(title_widget=Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
         about = Gtk.Button(icon_name="help-about-symbolic", tooltip_text="About")
         about.connect("clicked", lambda _b: Adw.AboutDialog(
             application_name="Linux App Installer", application_icon=APP_ID, version=VERSION,
+            website="https://github.com/Majid-Ali-Watto/linux-app-installer",
             comments="Install any Linux package file, and choose how.").present(self))
         header.pack_end(about)
         home = page("Linux App Installer", self.stack, header)
@@ -89,50 +61,43 @@ class Window(Adw.ApplicationWindow):
         return home
 
     def install_tab(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
-        zone = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, css_classes=["drop-zone"])
-        zone.append(Gtk.Image(icon_name="package-x-generic-symbolic", pixel_size=64, css_classes=["dim-label"]))
-        zone.append(Gtk.Label(label="Drop a downloaded file here", css_classes=["title-2"], wrap=True))
-        zone.append(Gtk.Label(label=".deb · .rpm · AppImage · Snap · Flatpak · .tar.gz · .zip · .run · .sh · .iso",
-                              css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER))
-        browse = Gtk.Button(label="Choose a File…", halign=Gtk.Align.CENTER, margin_top=6,
-                            css_classes=["pill", "suggested-action"])
-        browse.connect("clicked", self.on_browse)
-        zone.append(browse)
+        zone = vbox(Gtk.Image(icon_name="package-x-generic-symbolic", pixel_size=64, css_classes=["dim-label"]),
+                    Gtk.Label(label="Drop downloaded files here", css_classes=["title-2"], wrap=True),
+                    Gtk.Label(label=".deb · .rpm · AppImage · Snap · Flatpak · .tar.gz · .zip · .run · .sh · .iso",
+                              css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER),
+                    button("Choose Files…", self.browse, "pill", "suggested-action", halign=Gtk.Align.CENTER,
+                           margin_top=6), spacing=12, css_classes=["drop-zone"])
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-        drop.connect("drop", self.on_drop)
+        drop.connect("drop", lambda _t, files, _x, _y: self.open_files(files.get_files()))
         zone.add_controller(drop)
-        box.append(zone)
 
-        group = Adw.PreferencesGroup(title="Or type it")
-        self.entry = Adw.EntryRow(title="File path or app name, e.g. ~/Downloads/app.deb or vlc")
+        group = Adw.PreferencesGroup(title="Or type it", description="A file path, a download link, a GitHub project "
+                                     "such as github.com/owner/app, or an app name such as vlc")
+        self.entry = Adw.EntryRow(title="Path, link or app name")
+        self.entry.connect("entry-activated", lambda e: self.open_text(e.get_text()))
         self.go = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Continue", valign=Gtk.Align.CENTER,
                              css_classes=["flat"])
         self.go.connect("clicked", lambda _b: self.open_text(self.entry.get_text()))
-        self.entry.connect("entry-activated", lambda e: self.open_text(e.get_text()))
         self.entry.add_suffix(self.go)
         group.add(self.entry)
-        box.append(group)
         self.spinner = Gtk.Spinner(visible=False, spinning=True, height_request=32)
-        box.append(self.spinner)
-        return clamp(box)
+        return clamp(vbox(zone, group, self.spinner))
 
-    def on_browse(self, _button):
+    def browse(self):
         def chosen(dialog, result):
             try:
-                self.open_path(dialog.open_finish(result).get_path())
+                self.open_files(list(dialog.open_multiple_finish(result)))
             except GLib.Error:
                 pass  # closed without choosing
-        dialog = Gtk.FileDialog(title="Choose a package, program or archive")
-        downloads = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
-        if downloads:
-            dialog.set_initial_folder(Gio.File.new_for_path(downloads))
-        dialog.open(self, None, chosen)
+        Gtk.FileDialog(title="Choose packages, programs or archives",
+                       initial_folder=Gio.File.new_for_path(downloads_folder())).open_multiple(self, None, chosen)
 
-    def on_drop(self, _target, files, _x, _y):
-        paths = [f.get_path() for f in files.get_files() if f.get_path()]
-        if paths:
+    def open_files(self, files):
+        paths = [f.get_path() for f in files if f.get_path()]
+        if len(paths) == 1:
             self.open_path(paths[0])
+        elif paths:
+            self.open_batch(paths)
         return bool(paths)
 
     def open_text(self, text):
@@ -141,14 +106,16 @@ class Window(Adw.ApplicationWindow):
             return
         if text.startswith("file://"):
             text = Gio.File.new_for_uri(text).get_path() or text
-        if "/" in text or Path(text).is_file():
+        if LINK.match(text) and not Path(text).exists():
+            self.wait_for(lambda: download.resolve(text), self.show_remotes)
+        elif "/" in text or Path(text).is_file():
             self.open_path(text)
         else:
             self.wait_for(lambda: stores.search(text), lambda found: self.show_matches(text, found))
 
-    def open_path(self, path):
+    def open_path(self, path, source=None):
         def look():
-            pkg = detect.inspect(path)
+            pkg = detect.inspect(path, source)
             return pkg, methods.methods_for(pkg)
         self.wait_for(look, lambda found: self.show_package(*found))
 
@@ -172,35 +139,103 @@ class Window(Adw.ApplicationWindow):
         self.go.set_sensitive(False)
         in_background(work, done)
 
+    # Downloading
+
+    def show_remotes(self, remotes):
+        if len(remotes) == 1:
+            self.download(remotes[0])
+            return
+        source = remotes[0].source
+        group = Adw.PreferencesGroup(title=esc(f"{source['repo']} {source['tag']}"),
+                                     description="Files of this release that suit your computer")
+        for n, remote in enumerate(remotes):
+            check = "checksum published" if remote.sha256 or remote.sums else "no checksum published"
+            row = Adw.ActionRow(title=esc(remote.name), subtitle=f"{detect.human_size(remote.size)} · {check}")
+            if n == 0:
+                row.add_suffix(Gtk.Label(label="Recommended", valign=Gtk.Align.CENTER, css_classes=["recommended"]))
+            row.add_suffix(button("Download", lambda r=remote: self.download(r), *(["suggested-action"] if n == 0 else [])))
+            group.add(row)
+        self.nav.push(page(source["repo"], clamp(group)))
+
+    def download(self, remote):
+        if self.running:
+            self.toast("Still working on the previous request.")
+            return
+        state = {"cancelled": False, "shown": 0}
+        bar = Gtk.ProgressBar(show_text=True, text="Connecting…")
+        cancel = button("Cancel", lambda: state.update(cancelled=True), halign=Gtk.Align.CENTER)
+        view = page("Downloading", vbox(Gtk.Label(label=remote.name or remote.url, wrap=True, css_classes=["title-4"]),
+                                        bar, cancel, valign=Gtk.Align.CENTER, margin_start=48, margin_end=48))
+        view.set_can_pop(False)
+        self.nav.push(view)
+        self.running = view
+
+        def progress(done, total):
+            if done - state["shown"] > 1 << 20 or done == total:
+                state["shown"] = done
+                GLib.idle_add(show, done, total)
+
+        def show(done, total):
+            bar.set_text(detect.human_size(done) + (f" of {detect.human_size(total)}" if total else ""))
+            bar.set_fraction(min(done / total, 1)) if total else bar.pulse()
+
+        def finished(path, error):
+            self.running = None
+            view.set_can_pop(True)
+            self.nav.pop()
+            if error:
+                self.toast(error)
+            elif path:
+                self.open_path(str(path), remote.source)
+        in_background(lambda: download.fetch(remote, downloads_folder(), progress, lambda: state["cancelled"]), finished)
+
     # Choosing a method
 
     def show_package(self, pkg, choices):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
-        for warning in pkg.warnings:
-            row = Gtk.Box(spacing=12, css_classes=["card"])
-            row.append(Gtk.Image(icon_name="dialog-warning-symbolic", css_classes=["warning"], margin_start=14))
-            row.append(Gtk.Label(label=warning, wrap=True, xalign=0, hexpand=True, margin_top=12, margin_bottom=12,
-                                 margin_end=14))
-            box.append(row)
-        box.append(self.method_group("Choose how to install", pkg.name, choices))
+        box = vbox(*(notice(w) for w in pkg.warnings))
+        group = self.method_group("Choose how to install", pkg.name, choices, pkg.source)
+        box.append(group)
+        if pkg.kind in contents.READERS:
+            box.append(button("Read the Script" if pkg.kind == "script" else "Look Inside",
+                              lambda: self.look_inside(pkg), halign=Gtk.Align.START))
         details = Adw.PreferencesGroup(title="Details")
         for label, value in pkg.facts:
             if value:
                 details.add(Adw.ActionRow(title=label, subtitle=esc(value), subtitle_selectable=True,
                                           css_classes=["property"]))
-        if pkg.kind == "script":
-            read = Gtk.Button(label="Read the Script", halign=Gtk.Align.START)
-            read.connect("clicked", self.on_read, pkg.path)
-            box.append(read)
+        check = Adw.EntryRow(title="Paste the published SHA-256 or SHA-512 to check this file", show_apply_button=True)
+        check.connect("apply", lambda e: self.check_sum(pkg, e, group))
+        details.add(check)
         box.append(details)
         self.nav.push(page(pkg.name, clamp(box)))
 
-    def on_read(self, _button, path):
-        editor = Gio.AppInfo.get_default_for_type("text/plain", False)
-        if editor:
-            editor.launch([Gio.File.new_for_path(str(path))], None)
-        else:
-            self.toast("No text editor was found.")
+    def check_sum(self, pkg, entry, group):
+        expected = verify.find_sum(entry.get_text().strip(), pkg.path.name, only_file=True)
+        if not expected:
+            self.toast("This is not a SHA-256 or SHA-512 checksum.")
+            return
+
+        def done(matches, error):
+            entry.set_css_classes(["success" if matches else "error"])
+            entry.set_title("The checksum matches: this is the published file" if matches else
+                            "The checksum does NOT match. Do not install this file.")
+            group.set_sensitive(bool(matches))
+        in_background(lambda: verify.matches(pkg.path, expected), done)
+
+    def look_inside(self, pkg):
+        def show(found, error):
+            scripts, files = found or ([], [])
+            text = "".join(f"━━ {name} ━━\n{body.rstrip()}\n\n" for name, body in scripts)
+            text += "━━ Files ━━\n" + "\n".join(files) if files else ""
+            content = vbox(spacing=12, margin_top=12, margin_bottom=16, margin_start=16, margin_end=16)
+            if scripts and pkg.kind in ("deb", "rpm", "snap"):
+                content.append(notice("These scripts run as administrator when you install or remove it: "
+                                      + ", ".join(name for name, _ in scripts)))
+            content.append(Gtk.ScrolledWindow(child=text_view(text or "The content could not be listed. A tool for "
+                                                              "this file type may be missing."),
+                                              vexpand=True, css_classes=["card"]))
+            self.nav.push(page(f"Inside {pkg.name}", content))
+        in_background(lambda: contents.look(pkg), show)
 
     def show_matches(self, term, choices):
         if not choices:
@@ -208,154 +243,80 @@ class Window(Adw.ApplicationWindow):
             return
         self.nav.push(page(term, clamp(self.method_group(f"Sources for “{term}”", None, choices))))
 
-    def method_group(self, title, name, choices):
+    def method_group(self, title, name, choices, source=None):
         group = Adw.PreferencesGroup(title=esc(title), description="Open a row to see exactly what it will do.")
         for method in choices:
             row = Adw.ExpanderRow(title=esc(method.title), subtitle=esc(method.blocked or method.about))
             end = Gtk.Box(spacing=10)
             if method.recommended:
                 end.append(Gtk.Label(label="Recommended", valign=Gtk.Align.CENTER, css_classes=["recommended"]))
-            button = Gtk.Button(label=method.action, valign=Gtk.Align.CENTER, sensitive=not method.blocked,
-                                css_classes=["suggested-action"] if method.recommended else [])
-            button.connect("clicked", lambda _b, m=method: self.run(
-                f"{m.action}: {name or m.title}", m.steps, m.root,
-                lambda m=m: history.add(name or m.title, m), m.action))
-            end.append(button)
+            end.append(button(method.action, lambda m=method: self.install(name or m.title, m, source),
+                              *(["suggested-action"] if method.recommended else []), sensitive=not method.blocked))
             row.add_suffix(end)
-            row.add_row(Gtk.Label(label=method.preview, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, xalign=0, selectable=True,
-                                  css_classes=["command"]))
+            row.add_row(command_text(method.preview))
             group.add(row)
         return group
 
-    # Running
+    def install(self, name, method, source):
+        def success(run):
+            history.add(name, method, source)
+            self.installed.refresh()
+            desktop_file = apps.launcher(*apps.target(method.undo)) if method.undo else ""
+            if desktop_file:
+                run.add_button("Open", lambda: open_app(desktop_file), suggested=True)
+        if not self.running:
+            RunPage(self, f"{method.action}: {name}", method.steps, success)
 
-    def run(self, title, steps, root, on_success, action):
-        if self.running:
-            return
-        log = Gtk.TextView(editable=False, monospace=True, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
-                           left_margin=12, right_margin=12, top_margin=12, bottom_margin=12, css_classes=["log"])
-        scroll = Gtk.ScrolledWindow(child=log, vexpand=True, css_classes=["card"])
-        state = Gtk.Box(spacing=12)
-        spinner = Gtk.Spinner(spinning=True)
-        icon = Gtk.Image(visible=False, pixel_size=24)
-        status = Gtk.Label(label="Working… enter your password if asked." if root else "Working…",
-                           wrap=True, xalign=0, hexpand=True, css_classes=["heading"])
-        button = Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER, visible=not root)
-        for widget in (spinner, icon, status, button):
-            state.append(widget)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin_top=16, margin_bottom=16,
-                      margin_start=16, margin_end=16)
-        box.append(state)
-        box.append(scroll)
-        view = page(title, box)
-        view.set_can_pop(False)
-        self.nav.push(view)
-        self.running = run = {"process": None, "cancelled": False}
+    # Several files
 
-        def write(text):
-            buffer = log.get_buffer()
-            buffer.insert(buffer.get_end_iter(), ANSI.sub("", text))
-            adjustment = scroll.get_vadjustment()
-            GLib.idle_add(lambda: adjustment.set_value(adjustment.get_upper()) and False)
+    def open_batch(self, paths):
+        def look():
+            ready, skipped = [], []
+            for path in paths:
+                try:
+                    pkg = detect.inspect(path)
+                    method = batch.recommended(methods.methods_for(pkg))
+                    if method:
+                        ready.append((pkg, method))
+                    else:
+                        skipped.append((Path(path).name, pkg.damaged or "Open this one on its own, to choose how to run it."))
+                except detect.Unsupported as problem:
+                    skipped.append((Path(path).name, str(problem)))
+            plan = batch.Batch(ready) if ready else None
+            return plan, skipped, plan.warnings() if plan else []
+        self.wait_for(look, lambda found: self.show_batch(*found))
 
-        def work():
-            for step in steps:
-                if step[:2] != methods.HELPER:
-                    GLib.idle_add(write, f"$ {shlex.join(step)}\n")
-                process = subprocess.Popen(step, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                           stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
-                                           start_new_session=True, cwd=Path.home())
-                run["process"] = process
-                if run["cancelled"]:
-                    cancel()
-                for line in process.stdout:
-                    GLib.idle_add(write, line)
-                if process.wait():
-                    return process.returncode, step
-            return 0, None
+    def show_batch(self, plan, skipped, warnings):
+        box = vbox(*(notice(w) for w in warnings))
+        if plan:
+            count = len(plan.items)
+            group = Adw.PreferencesGroup(title=f"{count} files to install" if count > 1 else "1 file to install",
+                                         description="Each with its recommended method, and one password prompt for "
+                                                     "all administrator steps")
+            group.set_header_suffix(button("Install All", lambda: self.install_batch(plan), "suggested-action"))
+            for pkg, method in plan.items:
+                row = Adw.ActionRow(title=esc(f"{pkg.name} {pkg.version}".strip()),
+                                    subtitle=esc(f"{detect.KINDS[pkg.kind]} · {method.title}"))
+                group.add(row)
+            what = Adw.ExpanderRow(title="What it will do")
+            what.add_row(command_text(plan.preview))
+            group.add(what)
+            box.append(group)
+        if skipped:
+            group = Adw.PreferencesGroup(title="Not included")
+            for name, reason in skipped:
+                group.add(Adw.ActionRow(title=esc(name), subtitle=esc(reason)))
+            box.append(group)
+        self.nav.push(page("Several files", clamp(box)))
 
-        def cancel(_button=None):
-            run["cancelled"] = True
-            if run["process"] and run["process"].poll() is None:
-                os.killpg(run["process"].pid, signal.SIGTERM)
-
-        def done(result, error):
-            code, step = result or (1, None)
-            self.running = None
-            view.set_can_pop(True)
-            spinner.set_visible(False)
-            icon.set_visible(True)
-            button.disconnect(handler)
-            button.set_visible(True)
-            if code == 0 and not error:
-                on_success()
-                self.refresh_installed()
-                icon.set_from_icon_name("object-select-symbolic")
-                icon.add_css_class("success")
-                status.set_label("Finished")
-                button.set_label("Done")
-                button.connect("clicked", lambda _b: self.nav.pop_to_tag("home"))
-            else:
-                icon.set_from_icon_name("dialog-error-symbolic")
-                icon.add_css_class("error")
-                status.set_label(failure(code, step, error, run["cancelled"]))
-                button.set_label("Back" if action == "Remove" else "Try Another Way")
-                button.connect("clicked", lambda _b: self.nav.pop())
-        handler = button.connect("clicked", cancel)
-        in_background(work, done)
-
-    # Installed
-
-    def installed_tab(self):
-        self.installed = Adw.Bin()
-        self.refresh_installed()
-        return self.installed
-
-    def refresh_installed(self):
-        records = history.load()
-        if not records:
-            self.installed.set_child(Adw.StatusPage(
-                icon_name="view-list-symbolic", title="Nothing Installed Yet",
-                description="Software you install with this app is listed here, so you can remove it later."))
-            return
-        group = Adw.PreferencesGroup(title="Installed with this app")
-        for record in records:
-            row = Adw.ActionRow(title=esc(record["name"]), subtitle=esc(f"{record['method']} · {record['date']}"))
-            remove = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Remove", valign=Gtk.Align.CENTER,
-                                css_classes=["flat"])
-            remove.connect("clicked", self.on_remove, record)
-            row.add_suffix(remove)
-            group.add(row)
-        self.installed.set_child(clamp(group))
-
-    def on_remove(self, _button, record):
-        undo = record["undo"]
-        what = f"Its files in the app folder “{undo[3]}” are deleted." if undo[:2] == methods.HELPER else shlex.join(undo)
-        dialog = Adw.AlertDialog(heading=f"Remove {record['name']}?", body=what)
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("remove", "Remove")
-        dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
-
-        def answered(_dialog, response):
-            if response == "remove":
-                self.run(f"Remove: {record['name']}", [undo], "pkexec" in undo or "--system" in undo,
-                         lambda: history.discard(record), "Remove")
-            elif response == "forget":
-                history.discard(record)
-                self.refresh_installed()
-        dialog.add_response("forget", "Only Remove from List")
-        dialog.connect("response", answered)
-        dialog.present(self)
-
-
-def failure(code, step, error, cancelled):
-    if cancelled:
-        return "Cancelled"
-    if error:
-        return f"It could not start: {error}"
-    if step and step[0] == "pkexec" and code in (126, 127):
-        return "The password prompt was closed or refused, so nothing was changed."
-    return f"It failed with exit code {code}. The reason is usually in the last lines below."
+    def install_batch(self, plan):
+        def finished(_run, failed):
+            for n, (pkg, method) in enumerate(plan.items):
+                if n not in failed:
+                    history.add(pkg.name, method, pkg.source)
+            self.installed.refresh()
+        if not self.running:
+            RunPage(self, "Install several files", plan.steps, finished, batch=plan)
 
 
 class App(Adw.Application):
@@ -372,12 +333,8 @@ class App(Adw.Application):
             str(Path(__file__).resolve().parent.parent / "assets"))
 
     def do_activate(self):
-        window = self.props.active_window or Window(self)
-        window.present()
-        return window
+        (self.props.active_window or Window(self)).present()
 
     def do_open(self, files, _count, _hint):
-        window = self.props.active_window or Window(self)
-        window.present()
-        if files[0].get_path():
-            window.open_path(files[0].get_path())
+        self.do_activate()
+        self.props.active_window.open_files(files)

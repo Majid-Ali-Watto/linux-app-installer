@@ -2,8 +2,10 @@
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 HELPER = [sys.executable, str(Path(__file__).with_name("userinstall.py"))]
@@ -30,6 +32,7 @@ TOOLS = {
     "make": {"apt-get": ["build-essential"], "": ["make", "gcc"]},
     "cmake": {"apt-get": ["cmake", "build-essential"], "": ["cmake", "make", "gcc-c++"]},
     "meson": {"apt-get": ["meson", "build-essential"], "": ["meson", "gcc"]},
+    "bwrap": {"": ["bubblewrap"]},
     "gnome-disks": {"": ["gnome-disk-utility"]},
     "qemu-system-x86_64": {"apt-get": ["qemu-system-x86"], "": ["qemu"]},
     "libfuse2": {"apt-get": ["libfuse2t64"], "dnf": ["fuse-libs"], "": ["fuse2"]},
@@ -103,6 +106,24 @@ def place_files(pkg, kind, title, about, system=False, needs=(), recommended=Fal
                         f"Adds a terminal command in {bin_dir}")
 
 
+@lru_cache
+def sandbox_problem():
+    """Ubuntu 24.04 and some other systems forbid sandboxes made by normal users."""
+    if shutil.which("bwrap") and subprocess.run(["bwrap", "--ro-bind", "/", "/", "--unshare-all", "--proc", "/proc", "true"],
+                                                capture_output=True).returncode:
+        return "The security settings of this system do not allow sandboxes for normal users."
+    return ""
+
+
+def try_in_sandbox(pkg, kind, needs=()):
+    return Method("Try it in a sandbox", "Starts it without installing, and without access to your files. Nothing is "
+                  "kept after you close it.", [[*HELPER, "sandbox", kind, str(pkg.path)]], ("bwrap", *needs),
+                  blocked=sandbox_problem(), action="Try",
+                  shows="It can use: the internet, the screen and the graphics card\n"
+                        "It cannot see: your files, your passwords or other programs\n"
+                        "On X11, apps can still watch each other's windows")
+
+
 def for_deb(pkg):
     path, name = str(pkg.path), pkg.name
     flags = {"older": ["--allow-downgrades"], "same": ["--reinstall"]}.get(pkg.order, [])
@@ -120,6 +141,7 @@ def for_deb(pkg):
         place_files(pkg, "deb", "Only for me, no password",
                     "Unpacks it in your home folder. Works for self-contained apps; dependencies are not installed "
                     "and it does not update itself.", needs=("dpkg-deb",)),
+        try_in_sandbox(pkg, "deb", ("dpkg-deb",)),
     ]
 
 
@@ -157,6 +179,7 @@ def for_appimage(pkg):
                     system=True),
         Method("Run once", "Starts it without installing anything.",
                [["chmod", "u+x", str(pkg.path)], ["env", "APPIMAGE_EXTRACT_AND_RUN=1", str(pkg.path)]], action="Run"),
+        try_in_sandbox(pkg, "appimage-unpacked"),
     ]
 
 
@@ -194,6 +217,7 @@ def for_archive(pkg):
                     needs=needs, recommended=True),
         place_files(pkg, "archive", "For all users", "Unpacks it in /opt, for every account on this computer.",
                     system=True, needs=needs),
+        try_in_sandbox(pkg, "archive", needs),
     ]
 
 
@@ -233,6 +257,7 @@ def for_program(pkg):
         place_files(pkg, "binary", "Add as a command, only for me", "For a single ready-to-use program.",
                     recommended=not pkg.installer),
         place_files(pkg, "binary", "Add as a command for all users", "For every account on this computer.", system=True),
+        *([] if pkg.installer else [try_in_sandbox(pkg, "binary")]),
         *runs,
     ]
 
@@ -271,4 +296,7 @@ BUILDERS = {
 
 
 def methods_for(pkg):
-    return prepare(BUILDERS[pkg.kind](pkg))
+    choices = BUILDERS[pkg.kind](pkg)
+    for method in choices:
+        method.blocked = pkg.damaged or method.blocked
+    return prepare(choices)

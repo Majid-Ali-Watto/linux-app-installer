@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import verify
 from .userinstall import slugify
 
 KINDS = {
@@ -37,6 +38,8 @@ class Package:
     needs_fuse2: bool = False
     classic: bool = False                          # snap that needs classic confinement
     installer: bool = False                        # a program that is itself an installer
+    damaged: str = ""                              # failed checksum or signature; blocks installing
+    source: dict = field(default_factory=dict)     # where it was downloaded, to look for updates
 
     @property
     def slug(self):
@@ -122,6 +125,46 @@ def identify(path):
     raise Unsupported("This file is not a Linux package, program or archive this app knows.")
 
 
+def elf_sections(path):
+    """[(name, offset, size)] and the end of the section table."""
+    with open(path, "rb") as f:
+        header = f.read(64)
+        wide = header[4] == 2
+        number = lambda data, at, size: int.from_bytes(data[at:at + size], "little")  # noqa: E731
+        table = number(header, 0x28, 8) if wide else number(header, 0x20, 4)
+        entry, count, names = (number(header, (0x3A if wide else 0x2E) + i * 2, 2) for i in range(3))
+        sections = []
+        for i in range(count):
+            f.seek(table + i * entry)
+            row = f.read(entry)
+            offset, size = (number(row, 0x18, 8), number(row, 0x20, 8)) if wide else (number(row, 0x10, 4), number(row, 0x14, 4))
+            sections.append((number(row, 0, 4), offset, size))
+        if not names < len(sections):
+            return [], table + entry * count
+        f.seek(sections[names][1])
+        text = f.read(sections[names][2])
+    return [(text[name:].split(b"\0")[0].decode(errors="replace"), offset, size) for name, offset, size in sections], \
+        table + entry * count
+
+
+def elf_end(path):
+    """Where the program part of an AppImage ends and its file system starts."""
+    return elf_sections(path)[1]
+
+
+def appimage_source(path):
+    """The GitHub repository an AppImage says it is updated from."""
+    for name, offset, size in elf_sections(path)[0]:
+        if name == ".upd_info":
+            with open(path, "rb") as f:
+                f.seek(offset)
+                parts = f.read(min(size, 4096)).strip(b"\0").decode(errors="replace").split("|")
+            if parts[0] == "gh-releases-zsync" and len(parts) == 5 and parts[3] == "latest":
+                return {"repo": f"{parts[1]}/{parts[2]}", "asset": path.name, "glob": parts[4].removesuffix(".zsync"),
+                        "sha256": verify.digest(path)}
+    return {}
+
+
 def human_size(size):
     for unit in ("B", "KB", "MB"):
         if size < 1000:
@@ -130,7 +173,7 @@ def human_size(size):
     return f"{size:.1f} GB"
 
 
-def inspect(path):
+def inspect(path, source=None):
     path = Path(path).expanduser().resolve()
     if path.is_dir():
         raise Unsupported("This is a folder. Choose the package file inside it.")
@@ -140,7 +183,7 @@ def inspect(path):
         kind, head, build = identify(path)
     except PermissionError:
         raise Unsupported(f"You have no permission to read {path}")
-    pkg = Package(path, kind, path.name, build=build)
+    pkg = Package(path, kind, path.name, build=build, source=source or {})
     pkg.facts = [("File", str(path)), ("Type", KINDS[kind]), ("Size", human_size(path.stat().st_size))]
     if head.startswith(b"\x7fELF"):
         check_machine(pkg, int.from_bytes(head[18:20], "little"))
@@ -152,6 +195,7 @@ def inspect(path):
         match = re.search(rb"^Name=(.+)$", head, re.M)
         pkg.name = match.group(1).decode().strip() if match else pkg.name
     elif kind == "appimage":
+        pkg.source = pkg.source or appimage_source(path)
         pkg.needs_fuse2 = b"libfuse.so.2" in head and "libfuse.so.2" not in output("/sbin/ldconfig", "-p")
         if pkg.needs_fuse2:
             pkg.warnings.append("This AppImage needs FUSE 2, which is not installed. The unpacked method works without it.")
@@ -159,6 +203,7 @@ def inspect(path):
         pkg.installer = bool(re.search(r"\.(run|bin)$|install|setup", path.name, re.I))
     elif kind == "script":
         pkg.warnings.append("A script can do anything your account can. Read it first, and run it only if you trust its source.")
+    verify.check(pkg)
     return pkg
 
 
@@ -194,26 +239,28 @@ def read_deb(pkg):
             if subprocess.run(["dpkg", "--compare-versions", pkg.version, operator, current]).returncode == 0:
                 pkg.order = order
         pkg.facts.append(("Installed now", f"{current} (this file is {'the same' if pkg.order == 'same' else pkg.order})"))
-    simulate_apt(pkg)
-
-
-def simulate_apt(pkg):
-    """Ask apt what would change, so extra packages and removals are seen before installing."""
-    if not str(pkg.path).endswith(".deb"):
-        return
-    command = ["apt-get", "-s", "install", "--allow-downgrades", str(pkg.path)]
-    done = subprocess.run(command, capture_output=True, text=True, env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
-    if done.returncode:
-        reasons = re.findall(r"(Depends: .+|Conflicts: .+|Breaks: .+)", done.stdout)
-        pkg.warnings.append("apt cannot satisfy its dependencies" + (": " + "; ".join(reasons[:3]) if reasons else "."))
-        return
-    extra = sorted(set(re.findall(r"^Inst (\S+)", done.stdout, re.M)) - {pkg.name})
-    removed = sorted(set(re.findall(r"^Remv (\S+)", done.stdout, re.M)))
+    problem, extra, removed = simulate_apt([str(pkg.path)])
+    if problem:
+        pkg.warnings.append(problem)
+    extra = [p for p in extra if p != pkg.name]
     if extra:
         more = f" and {len(extra) - 8} more" if len(extra) > 8 else ""
         pkg.facts.append(("Also installs", ", ".join(extra[:8]) + more))
     if removed:
         pkg.warnings.append("Installing this REMOVES: " + ", ".join(removed))
+
+
+def simulate_apt(paths):
+    """(problem, packages installed, packages removed) if apt installed these files now."""
+    paths = [p for p in paths if p.endswith(".deb")]  # apt takes other names for package names
+    if not paths:
+        return "", [], []
+    command = ["apt-get", "-s", "install", "--allow-downgrades", *paths]
+    done = subprocess.run(command, capture_output=True, text=True, env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    if done.returncode:
+        reasons = re.findall(r"(Depends: .+|Conflicts: .+|Breaks: .+)", done.stdout)
+        return "apt cannot satisfy the dependencies" + (": " + "; ".join(reasons[:3]) if reasons else "."), [], []
+    return "", *(sorted(set(re.findall(rf"^{word} (\S+)", done.stdout, re.M))) for word in ("Inst", "Remv"))
 
 
 def read_rpm(pkg):

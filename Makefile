@@ -1,3 +1,5 @@
+PYTHON ?= python3
+
 .DEFAULT_GOAL := help
 .PHONY: help run test deb deb-install deb-remove clean
 
@@ -8,7 +10,7 @@ run: ## Run from this folder
 	./linux-app-installer
 
 test: ## Unit tests; nothing is installed on this system
-	python3 -B -m unittest discover -s tests
+	$(PYTHON) -B -m unittest discover -s tests -t .
 
 deb: ## Build the .deb in dist/
 	packaging/deb/build.sh

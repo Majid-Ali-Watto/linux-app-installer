@@ -378,6 +378,62 @@ def remove(slug, system):
     print(f"Removed {final}")
 
 
+def sandbox(kind, file):
+    """Run a program that sees the system read-only, an empty home folder and nothing else of the user's."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+        tmp = Path(tmp)
+        tree = tmp / "app"
+        if kind in ("binary", "appimage-unpacked"):
+            tree.mkdir()
+            program = tree / "program"
+            shutil.copyfile(file, program)
+            program.chmod(0o755)
+        else:
+            unpack(kind, file, tree)
+            tree = flatten(tree) if kind == "archive" else tree
+            original = find_desktop(tree)
+            tokens = split_exec(desktop_value(original, "Exec")) if original else []
+            program = (resolve_in(tree, tokens[program_index(tokens)]) if tokens else None) or \
+                guess_program(tree, slugify(file.name))
+            if program is None:
+                raise InstallError("No program was found inside.")
+            program.chmod(program.stat().st_mode | 0o755)
+        command = sandbox_command(tree, program.relative_to(tree))
+        print("Started in the sandbox. Close the app, or cancel here, when you are done.")
+        return subprocess.run(command).returncode
+
+
+def sandbox_command(tree, program):
+    env, home = os.environ, str(Path.home())
+    runtime = env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    command = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--clearenv",
+               "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev",
+               "--tmpfs", "/tmp", "--tmpfs", "/run", "--perms", "0700", "--dir", runtime, "--dir", home,
+               "--dev-bind-try", "/dev/dri", "/dev/dri", "--ro-bind-try", "/sys/dev/char", "/sys/dev/char",
+               "--ro-bind-try", "/sys/devices", "/sys/devices",
+               "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]
+    for name in ("/bin", "/sbin", "/lib", "/lib64"):
+        command += ["--symlink", os.readlink(name), name] if os.path.islink(name) else ["--ro-bind-try", name, name]
+    if (tree / "opt").is_dir():  # packages look for their files at this fixed place
+        command += ["--ro-bind", tree / "opt", "/opt"]
+    passed = {"HOME": home, "XDG_RUNTIME_DIR": runtime, "PATH": "/usr/bin:/bin", "APPIMAGE_EXTRACT_AND_RUN": "1",
+              "LANG": env.get("LANG", "C.UTF-8"), "ELECTRON_OZONE_PLATFORM_HINT": "auto"}
+    if env.get("WAYLAND_DISPLAY"):
+        socket = os.path.join(runtime, env["WAYLAND_DISPLAY"])
+        command += ["--ro-bind-try", socket, socket]
+        passed["WAYLAND_DISPLAY"] = env["WAYLAND_DISPLAY"]
+    if env.get("DISPLAY"):
+        command += ["--ro-bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"]
+        passed["DISPLAY"] = env["DISPLAY"]
+        if env.get("XAUTHORITY"):
+            command += ["--ro-bind-try", env["XAUTHORITY"], "/run/xauthority"]
+            passed["XAUTHORITY"] = "/run/xauthority"
+    for name, value in passed.items():
+        command += ["--setenv", name, value]
+    return [*command, "--ro-bind", tree, "/app", "--chdir", home, "--", Path("/app") / program]
+
+
 IN_TERMINAL = """status=130
 trap 'echo $status > "$0.tmp"; mv "$0.tmp" "$0"' EXIT
 trap 'exit 130' HUP INT TERM
@@ -419,6 +475,9 @@ def main():
     p = commands.add_parser("remove")
     p.add_argument("slug")
     p.add_argument("--system", action="store_true")
+    p = commands.add_parser("sandbox")
+    p.add_argument("kind", choices=["appimage-unpacked", "binary", "archive", "deb"])
+    p.add_argument("file", type=Path)
     p = commands.add_parser("terminal")
     p.add_argument("cwd")
     p.add_argument("argv", nargs=argparse.REMAINDER)
@@ -431,6 +490,8 @@ def main():
             build(args.file, args.slug)
         elif args.command == "remove":
             remove(args.slug, args.system)
+        elif args.command == "sandbox":
+            return sandbox(args.kind, args.file)
         else:
             return terminal(args.cwd, args.argv)
     except InstallError as error:

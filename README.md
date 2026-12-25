@@ -14,7 +14,12 @@
 
 ## What it does
 
-Drop in a file, browse for it, or type its path. The app recognises the file by its content, recommends one install method and offers the others. Type an app name such as `vlc` instead to compare what APT, Snap and Flatpak offer.
+Give it any of these:
+
+- **Files:** drop them in, browse, or type a path. The app recognises a file by its content, recommends one install method and offers the others.
+- **A link:** a direct download, or a GitHub project such as `github.com/owner/app`. It lists the release files that suit your computer, the best one first.
+- **A name:** type `vlc` to compare what APT, Snap and Flatpak offer.
+- **Several files:** they are installed together, with one password prompt.
 
 | File | Ways to install |
 |---|---|
@@ -29,10 +34,14 @@ Drop in a file, browse for it, or type its path. The app recognises the file by 
 | Container image archives | Load into Docker |
 | Arch packages | pacman, on Arch-based systems |
 
-- **Nothing hidden:** open a method to see its commands, or where its files will go.
+- **Nothing hidden:** open a method to see its commands, or where its files will go. *Look Inside* shows a package's files and the scripts it runs as administrator.
+- **Checked downloads:** files are compared with the checksum their publisher lists on GitHub or in a file beside them, and with GPG signatures when you have the key. You can also paste a checksum. A file that fails is not installed.
+- **Sandbox:** try an AppImage, program, archive or `.deb` without installing it and without giving it access to your files. Some systems, such as Ubuntu 24.04, do not allow this by default.
+- **Help when it fails:** common errors, such as a busy package manager, a full disk or a missing library, are explained, often with a button that repairs them.
 - **Warnings first:** wrong architecture, missing dependencies, packages that would be removed, and AppImages that need FUSE 2.
 - **Missing tools:** if a method needs a tool you don't have, it is installed first when your package manager offers it.
-- **Clean removal:** the Installed tab removes what you installed with the app. Alien conversions, Docker images and anything a script or installer program set up are not tracked there.
+- **All your apps in one place:** the Installed tab opens and removes APT, RPM, Snap, Flatpak and unpacked apps, and offers to move leftover settings to the trash. Docker images and anything a script or installer program set up are not listed.
+- **Updates:** for apps installed from a link, and AppImages that name their GitHub project, the Installed tab shows when a newer version is out. It asks the download server once, when you first open the tab.
 
 ## Install
 
@@ -67,11 +76,11 @@ Existing folders and commands that this app did not create are never overwritten
 
 ## Safety
 
-The app does not check whether software is trustworthy. Install only files from sources you trust: packages and scripts can run code with your rights, or as administrator. Administrator steps ask for your password through the system prompt (`pkexec`), or `sudo` in a terminal.
+A matching checksum shows that a file is what its publisher released, not that it is harmless. Install only files from sources you trust: packages and scripts can run code with your rights, or as administrator. Administrator steps ask for your password through the system prompt (`pkexec`), or `sudo` in a terminal.
 
 ## Status
 
-Real installs and removals of `.deb`, AppImage, `.tar.gz` and APT packages were tested in Ubuntu containers. RPM, Snap, Flatpak, Docker and disk image methods have not yet been tested with real installs.
+Every change is tested on GitHub with real installs and removals of `.deb`, RPM (Ubuntu and Fedora), AppImage, archive, Snap, Flatpak and Docker files, and by driving the window itself. For disk images, the tests only check that the virtual machine and the USB writer open. Zypper and pacman methods are untested.
 
 ## Development
 
@@ -79,3 +88,5 @@ Real installs and removals of `.deb`, AppImage, `.tar.gz` and APT packages were 
 make test   # unit tests; nothing is installed on your system
 make deb    # build dist/linux-app-installer_<version>_all.deb
 ```
+
+`tests/ui_smoke.py` and `tests/real_installs.py` install real software, so run them only on throwaway machines; GitHub Actions does it for every push. Pushing a tag such as `v1.0.0` publishes a release with the `.deb` and its checksum.

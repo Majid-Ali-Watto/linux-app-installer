@@ -219,7 +219,7 @@ class History(TempCase):
             method.undo = [*methods.HELPER, "remove", "demo"]
             history.add("demo", method)
             self.assertEqual(len(history.load()), 1)
-            history.discard(history.load()[0])
+            history.discard(("files", "demo"))
             self.assertEqual(history.load(), [])
 
 

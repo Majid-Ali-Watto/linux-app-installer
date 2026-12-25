@@ -23,7 +23,7 @@ Maintainer: Majid Ali <majidaliqau@gmail.com>
 Section: admin
 Priority: optional
 Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), pkexec, desktop-file-utils
-Recommends: unzip, squashfs-tools
+Recommends: unzip, squashfs-tools, gpg, bubblewrap
 Description: Install any Linux software file, and choose how
  Opens .deb, .rpm, AppImage, Snap, Flatpak, archive, script and disk image
  files, offers several ways to install each one and shows the exact commands.

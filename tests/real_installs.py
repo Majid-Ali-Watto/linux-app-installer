@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from appinstaller import apps, detect, methods  # noqa: E402
+from appinstaller import apps, detect, failures, methods  # noqa: E402
 
 FLATPAK_APP = "org.gnome.Chess"
 ALPINE = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-virt-3.21.3-x86_64.iso"
@@ -80,7 +80,11 @@ def rpm(folder):
         run("sudo", "apt-get", "remove", "-y", "lai-demo")
     else:
         cycle(path, methods.manager().upper(), works)
-        cycle(path, "rpm", works)
+        unsigned = subprocess.run(["rpm", "-U", "--test", path], capture_output=True, text=True).stderr
+        if "no signature" in unsigned:  # Fedora 45 and newer refuse it, so the app must explain why
+            assert "not signed" in failures.explain(unsigned).message
+        else:
+            cycle(path, "rpm", works)
     cycle(path, "Only for me, no password", works)
 
 

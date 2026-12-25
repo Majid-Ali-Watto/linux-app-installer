@@ -18,7 +18,7 @@ OTHER_SYSTEM = re.compile(r"(^|[^a-z])(win(dows|32|64)?|mac(os)?|darwin|osx|andr
 INSTALLABLE = re.compile(r"\.(deb|rpm|appimage|snap|flatpak|run|tar\.\w+|t[gx]z|zip)$", re.I)
 ARCHITECTURES = (  # first match wins, so x86_64 is tried before x86
     ("x86_64", r"x86[-_]?64|x64|amd64|linux64"), ("aarch64", r"aarch64|arm64"), ("arm", r"arm(hf|v\d\w*|el)?"),
-    ("i386", r"i[3-6]86|x86|ia32|linux32"), ("other", r"riscv64|ppc64(le|el)?|s390x|loong\w*|mips\w*"))
+    ("i386", r"i[3-6]86|x86|ia32|linux32"), ("other", r"riscv\w*|(ppc|powerpc)\w*|s390x?|loong\w*|mips\w*"))
 SIDECARS = (".sha256", ".sha256sum", ".sha512", ".asc", ".sig")
 
 

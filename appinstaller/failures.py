@@ -62,6 +62,9 @@ KNOWN = [  # the first match wins, so causes come before the general errors they
     (r"held broken packages|Depends: .+ but it is not|unmet dependencies", lambda m: Fix(
         "It depends on packages this system does not offer; it was probably made for another version. "
         "Try the unpack method, or look for a file made for your system.")),
+    (r"does not verify: no signature", lambda m: Fix(
+        "This package is not signed, and rpm refuses unsigned packages on this system. If you trust where it came "
+        "from, go back and use the recommended method.")),
     (r"error while loading shared libraries: ([\w.+-]+)", missing_library),
     (r"dlopen\(\): error loading (libfuse\.so\.2)", missing_library),
     (r"fatal error: (\S+\.h[p]*): No such file", missing_header),

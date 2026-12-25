@@ -82,7 +82,7 @@ class Verify(TempCase):
 class Download(TempCase):
     def test_ranks_files_for_this_computer(self):
         names = ["App-1.0-arm64.AppImage", "App-1.0.AppImage", "app_1.0_amd64.deb", "App.exe", "App-1.0-mac.zip",
-                 "app-darwin-x64.tar.gz", "app-1.0-linux-x64.tar.gz", "app.deb.sha256", "app-1.0.x86_64.rpm", "App.apk"]
+                 "app-darwin-x64.tar.gz", "app-riscv64gc-linux.tar.gz", "app-powerpc64le-linux.tar.gz", "app-1.0-linux-x64.tar.gz", "app.deb.sha256", "app-1.0.x86_64.rpm", "App.apk"]
         with mock.patch.object(download.platform, "machine", return_value="x86_64"), \
                 mock.patch.object(download, "manager", return_value="apt-get"):
             self.assertEqual(download.rank(names), ["app_1.0_amd64.deb", "App-1.0.AppImage", "app-1.0-linux-x64.tar.gz",
@@ -154,6 +154,7 @@ class Failures(unittest.TestCase):
                     ("write error: No space left on device", "disk is full", "clean"),
                     ("app: error while loading shared libraries: libgtk-3.so.0: cannot", "libgtk-3-0", "libgtk-3-0"),
                     ("E: Failed to fetch http://x  404  Not Found", "out of date", "update"),
+                    ("package a-1.0 does not verify: no signature", "not signed", None),
                     ("a.c:1:10: fatal error: zlib.h: No such file", "zlib.h", None)):
                 fix = failures.explain("some output\n" + log)
                 self.assertIn(words, fix.message)

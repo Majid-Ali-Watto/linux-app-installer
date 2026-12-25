@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Linux App Installer
+Comment=Install .deb, AppImage, Snap, Flatpak and other Linux software files
+Exec=linux-app-installer %f
+Icon=org.linuxappinstaller.App
+Terminal=false
+Categories=System;PackageManager;
+Keywords=deb;rpm;appimage;snap;flatpak;install;software;
+MimeType=application/vnd.debian.binary-package;application/x-rpm;application/vnd.appimage;application/vnd.snap;application/vnd.flatpak;application/vnd.flatpak.ref;

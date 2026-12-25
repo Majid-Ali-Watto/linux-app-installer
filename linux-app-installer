@@ -1,0 +1,11 @@
+#!/usr/bin/python3
+"""Starts Linux App Installer; a file path may be given to open it directly."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True
+
+from appinstaller.app import App  # noqa: E402
+
+sys.exit(App().run(sys.argv))

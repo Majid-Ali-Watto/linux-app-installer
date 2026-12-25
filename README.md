@@ -10,7 +10,7 @@
 
 <p align="center">
   <img src="assets/screenshot-home.png" alt="Start screen: drop or choose files, or type a path, link or app name" width="49%">
-  <img src="assets/screenshot.png" alt="Four ways to install a .deb file, with APT recommended" width="49%">
+  <img src="assets/screenshot.png" alt="Four ways to install a .deb file, with APT recommended, or try it in a sandbox first" width="49%">
 </p>
 
 ## What it does

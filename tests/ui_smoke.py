@@ -9,16 +9,26 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from appinstaller import app, history  # noqa: E402
+from appinstaller import app, download, history  # noqa: E402
 from appinstaller.ui import Adw, GLib, Gtk  # noqa: E402
 
 shots = Path(sys.argv[1]) if len(sys.argv) > 1 else None
 folder = Path(tempfile.mkdtemp())
 app.downloads_folder = lambda: str(folder)
+messages = []  # brief messages the app showed; printed when a check fails
 result = {"error": "it did not finish in time"}
+
+
+class SignIn(urllib.request.BaseHandler):
+    """GitHub's shared runners often use up the hourly limit for anonymous API requests."""
+    def https_request(self, request):
+        if request.host == "api.github.com" and os.environ.get("GITHUB_TOKEN"):
+            request.add_unredirected_header("Authorization", f"Bearer {os.environ['GITHUB_TOKEN']}")
+        return request
 
 
 def make_files():
@@ -48,6 +58,9 @@ def widgets(root, kind=Gtk.Widget):
 def flows(window):
     """A generator: each yield lets the interface run for that many milliseconds."""
     hello, sl = make_files()
+    show_message = window.toast
+    window.toast = lambda words: (messages.append(str(words)), show_message(words))
+    download.opener.add_handler(SignIn())
 
     def shown():
         return window.nav.get_visible_page()
@@ -56,7 +69,7 @@ def flows(window):
         return "\n".join(w.get_label() for w in widgets(shown(), Gtk.Label))
 
     def see(words):
-        assert words in text(), f"'{words}' is not on the page:\n{text()}"
+        assert words in text(), f"'{words}' is not on the page:\n{text()}\nMessages: {messages}"
 
     def click(label):
         found = [b for b in widgets(shown(), Gtk.Button) if b.get_label() == label and b.get_sensitive()]

@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from pathlib import Path
 
 MARKER = ".linux-app-installer"
 CACHE = Path.home() / ".cache/linux-app-installer"
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
 SKIP_SUFFIXES = {".so", ".node", ".o", ".a", ".debug", ".ko"}
 NOT_THE_PROGRAM = re.compile(r"install|setup|configure|crashpad|sandbox|updater", re.I)
 VERSION_TAIL = re.compile(
@@ -47,6 +49,13 @@ def places(system):
         return Path("/opt"), Path("/usr/local/share/applications"), Path("/usr/local/bin")
     local = Path.home() / ".local"
     return local / "opt", local / "share/applications", local / "bin"
+
+
+def clear_old_cache(days=1):
+    """Delete unpacked copies left behind by a crash or a power cut."""
+    for folder in CACHE.glob("tmp*"):
+        if folder.stat().st_mtime < time.time() - days * 86400:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def app_dir(slug, system):
@@ -129,13 +138,16 @@ def split_exec(value):
 
 
 def find_icon(root, name, slug):
-    images = [p for p in root.rglob("*") if p.suffix.lower() in (".png", ".svg", ".xpm") and p.is_file()]
+    inside = root.resolve()  # a link could point at any file of the user
+    images = [p for p in root.rglob("*") if p.suffix.lower() in (".png", ".svg", ".xpm") and p.is_file()
+              and p.resolve().is_relative_to(inside)]
     wanted = re.sub(r"\.(png|svg|xpm)$", "", Path(name).name) if name else ""
     exact = [p for p in images if wanted and p.stem == wanted]
     if exact:
         return max(exact, key=lambda p: (p.suffix == ".svg", p.stat().st_size))
-    if (root / ".DirIcon").is_file():
-        return root / ".DirIcon"
+    own = root / ".DirIcon"
+    if own.is_file() and own.resolve().is_relative_to(inside):
+        return own
     guesses = [p for p in images if p.stem.lower().startswith(slug)
                or p.stem.lower() in ("icon", "logo", "app_icon", "default128", "default256")]
     return max(guesses, key=lambda p: (p.stem.lower().startswith(slug), p.stat().st_size), default=None)
@@ -212,7 +224,7 @@ def install(kind, file, slug, system):
     final = app_dir(slug, system)
     check_free(final)
     CACHE.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+    with tempfile.TemporaryDirectory(dir=CACHE, ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
         tree, lookup, original = tmp / slug, None, None
         if kind in ("appimage", "binary"):
@@ -251,7 +263,8 @@ def install(kind, file, slug, system):
         final_icon = None
         if icon:
             final_icon = final / f"app-icon{icon_suffix(icon)}"
-            shutil.copyfile(icon, tree / final_icon.name)
+            shutil.copyfile(icon, tmp / "icon")
+            os.replace(tmp / "icon", tree / final_icon.name)  # replaces a planted link instead of writing through it
         in_menu = bool(original or icon or kind.startswith("appimage"))
         if program.name == "AppRun":
             links = [slug]
@@ -266,6 +279,7 @@ def install(kind, file, slug, system):
 
         entry = desktop_text(original, slug.replace("-", " ").title(),
                              final / program.relative_to(tree), final_icon) if in_menu else None
+        (tree / MARKER).unlink(missing_ok=True)
         (tree / MARKER).touch()
         place(tree, final, slug, system, entry, [final / link for link in links], tmp)
     print(f"Installed in {final}")
@@ -274,7 +288,7 @@ def install(kind, file, slug, system):
 def place(tree, final, slug, system, entry, targets, tmp):
     _, menu, bin_dir = places(system)
     menu_file = menu / f"lai-{slug}.desktop"
-    targets = [t for t in targets if link_is_free(bin_dir / t.name, final)]
+    targets = [t for t in targets if link_is_free(bin_dir / t.name, final, slug)]
     if system:
         source = tmp / "entry.desktop"
         if entry:
@@ -306,11 +320,19 @@ def points_into(link, final):
     return link.is_symlink() and Path(os.readlink(link)).is_relative_to(final)
 
 
-def link_is_free(link, final):
-    if points_into(link, final) or not (link.exists() or link.is_symlink()):
+def link_is_free(link, final, slug):
+    if points_into(link, final):
         return True
-    print(f"Kept the existing {link}; no terminal command was added for it.")
-    return False
+    if link.exists() or link.is_symlink():
+        print(f"Kept the existing {link}; no terminal command was added for it.")
+        return False
+    hidden = shutil.which(link.name, path=SYSTEM_PATH)
+    if hidden and link.name != slug:  # only the app itself may come before a system command, not what it carries along
+        print(f"No terminal command {link.name} was added, because it would hide {hidden}.")
+        return False
+    if hidden:
+        print(f"Note: {link.name} in a terminal now runs this app instead of {hidden}.")
+    return True
 
 
 def refresh_menu(menu):
@@ -323,7 +345,7 @@ def build(file, slug):
     final = app_dir(slug, False)
     check_free(final)
     CACHE.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+    with tempfile.TemporaryDirectory(dir=CACHE, ignore_cleanup_errors=True) as tmp:
         unpack("archive", file, Path(tmp) / "src")
         src = flatten(Path(tmp) / "src")
         make = ["make", f"-j{os.cpu_count() or 1}"]
@@ -381,7 +403,7 @@ def remove(slug, system):
 def sandbox(kind, file):
     """Run a program that sees the system read-only, an empty home folder and nothing else of the user's."""
     CACHE.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+    with tempfile.TemporaryDirectory(dir=CACHE, ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
         tree = tmp / "app"
         if kind in ("binary", "appimage-unpacked"):
@@ -400,7 +422,7 @@ def sandbox(kind, file):
                 raise InstallError("No program was found inside.")
             program.chmod(program.stat().st_mode | 0o755)
         command = sandbox_command(tree, program.relative_to(tree))
-        print("Started in the sandbox. Close the app, or cancel here, when you are done.")
+        print("Started in the sandbox. Close the app, or press Stop here, when you are done.")
         return subprocess.run(command).returncode
 
 
@@ -415,7 +437,8 @@ def sandbox_command(tree, program):
                "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]
     for name in ("/bin", "/sbin", "/lib", "/lib64"):
         command += ["--symlink", os.readlink(name), name] if os.path.islink(name) else ["--ro-bind-try", name, name]
-    if (tree / "opt").is_dir():  # packages look for their files at this fixed place
+    # packages look for their files in /opt; a link could point at the user's home folder
+    if (tree / "opt").is_dir() and not (tree / "opt").is_symlink():
         command += ["--ro-bind", tree / "opt", "/opt"]
     passed = {"HOME": home, "XDG_RUNTIME_DIR": runtime, "PATH": "/usr/bin:/bin", "APPIMAGE_EXTRACT_AND_RUN": "1",
               "LANG": env.get("LANG", "C.UTF-8"), "ELECTRON_OZONE_PLATFORM_HINT": "auto"}
@@ -461,7 +484,14 @@ def terminal(cwd, command):
         return int(status.read_text())
 
 
+def stop(*_):
+    """Leave through the usual cleanup when the app cancels us, so no unpacked copy stays behind."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(143)
+
+
 def main():
+    signal.signal(signal.SIGTERM, stop)
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("install")

@@ -58,8 +58,9 @@ def widgets(root, kind=Gtk.Widget):
 def flows(window):
     """A generator: each yield lets the interface run for that many milliseconds."""
     hello, sl = make_files()
-    show_message = window.toast
+    show_message, show_problem = window.toast, window.problem
     window.toast = lambda words: (messages.append(str(words)), show_message(words))
+    window.problem = lambda words, *more: (messages.append(str(words)), show_problem(words, *more))
     download.opener.add_handler(SignIn())
 
     def shown():

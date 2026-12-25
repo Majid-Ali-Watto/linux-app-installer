@@ -44,11 +44,14 @@ class Batch:
                          for n, (step, _) in enumerate(self.root))
 
     def warnings(self):
+        single = [f"{pkg.name}: {warning}" for pkg, _ in self.items for warning in pkg.warnings]
+        single += [f"{pkg.name}: this replaces the installed {pkg.installed} with the older {pkg.version}."
+                   for pkg, method in self.items if method.action == "Downgrade"]
         debs = [str(pkg.path) for pkg, _ in self.items if pkg.kind == "deb"]
         if not debs:
-            return []
+            return single
         problem, _extra, removed = simulate_apt(debs)
-        return ([problem] if problem else []) + (["Installing these REMOVES: " + ", ".join(removed)] if removed else [])
+        return single + ([problem] if problem else []) + (["Installing these REMOVES: " + ", ".join(removed)] if removed else [])
 
     def failed(self, log, codes):
         """Numbers of the items that were not installed, from the log and the exit codes so far."""

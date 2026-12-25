@@ -35,6 +35,7 @@ jobs:
           printf '#!/bin/sh\nexec sudo -n "$@"\n' | sudo tee /usr/local/bin/pkexec > /dev/null
           sudo chmod +x /usr/local/bin/pkexec
       - run: sudo apt-get install -y -q python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 xvfb dbus-x11 imagemagick adwaita-icon-theme
+      - run: dbus-run-session xvfb-run /usr/bin/python3 -B -m unittest tests.test_window
       - run: |
           mkdir shots
           dbus-run-session xvfb-run -s "-screen 0 800x760x24" /usr/bin/python3 tests/ui_smoke.py shots

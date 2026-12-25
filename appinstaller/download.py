@@ -36,6 +36,8 @@ class Remote:
     beside: dict = field(default_factory=dict)      # suffix -> url of a checksum or signature for this file
     sums: list = field(default_factory=list)        # urls of files listing checksums
     source: dict = field(default_factory=dict)      # kept in the history, to look for updates
+    verified: str = ""                              # after fetch(): the result of the checksum check
+    warning: str = ""                               # after fetch(): why a published checksum was not used
 
 
 class HttpsOnly(urllib.request.HTTPRedirectHandler):
@@ -145,11 +147,25 @@ def file_name(reply, url):
 
 
 def small_text(url):
+    """Text of a small file, or None when it cannot be downloaded."""
     try:
         with open_url(url) as reply:
             return reply.read(1 << 20).decode(errors="replace")
     except DownloadError:
-        return ""
+        return None
+
+
+def find_published_sum(remote, name):
+    """(checksum or None, whether a checksum file could not be downloaded)"""
+    lists = [(u, True) for s, u in remote.beside.items() if s.startswith(".sha")] + [(u, False) for u in remote.sums]
+    missed = False
+    for url, only_file in lists:
+        text = small_text(url)
+        missed = missed or text is None
+        found = verify.find_sum(text or "", name, only_file)
+        if found:
+            return found, False
+    return None, missed
 
 
 def fetch(remote, folder, progress=lambda done, total: None, cancelled=lambda: False):
@@ -173,11 +189,7 @@ def fetch(remote, folder, progress=lambda done, total: None, cancelled=lambda: F
                     progress(done, total)
             if total and done < total:
                 raise DownloadError("The connection was lost before the download finished. Try again.")
-            expected = remote.sha256
-            for url in [] if expected else [u for s, u in remote.beside.items() if s.startswith(".sha")]:
-                expected = expected or verify.find_sum(small_text(url), name, only_file=True)
-            for url in [] if expected else remote.sums:
-                expected = expected or verify.find_sum(small_text(url), name)
+            expected, missed = (remote.sha256, False) if remote.sha256 else find_published_sum(remote, name)
             if expected and not verify.matches(part, expected):
                 raise DownloadError("The file does not match its published checksum, so it was deleted.")
             part.rename(path)
@@ -185,6 +197,10 @@ def fetch(remote, folder, progress=lambda done, total: None, cancelled=lambda: F
             raise DownloadError(f"The download failed: {error}")
         finally:
             part.unlink(missing_ok=True)
+        remote.verified = "Matches the published checksum" if expected else "Not checked: no checksum was found for it"
+        if missed and remote.source:  # a release lists these files; for a plain link they are only a guess
+            remote.warning = "The published checksum could not be downloaded, so this file was not checked. " \
+                             "Download it again later, or paste the checksum below."
         if not remote.source:
             remote.source = {"url": remote.url, **url_state(reply)}
     remote.sha256 = expected or ""

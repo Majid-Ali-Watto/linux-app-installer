@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from email.message import Message
 from pathlib import Path
@@ -13,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from appinstaller import (apps, batch, contents, detect, download, failures, history, methods,  # noqa: E402
-                          updates, verify)
+                          updates, userinstall, verify)
 from tests.test_installer import TempCase  # noqa: E402
 
 
@@ -53,6 +54,14 @@ class Verify(TempCase):
         self.assertEqual(verify.find_sum(f"SHA512 (app.deb) = {b}", "app.deb"), b.lower())
         self.assertIsNone(verify.find_sum(f"{a}  other", "app.deb"))
         self.assertEqual(verify.find_sum(a, "app.deb", only_file=True), a)
+
+    def test_crafted_names_and_lists_are_read_quickly(self):
+        start = time.time()
+        self.assertFalse(verify.SUMS_FILE.match("checksums" + "_a" * 40 + "!"))
+        verify.find_sum("a" * 64 + "  x" + " " * 20_000 + "y", "app.deb")
+        self.assertLess(time.time() - start, 1)
+        for name in ("SHA256SUMS", "checksums.txt", "sha512sum-v1.2_linux.txt", "app_checksums"):
+            self.assertEqual(bool(verify.SUMS_FILE.match(name)), not name.startswith("app"), name)
 
     def test_checksum_beside_the_file(self):
         script = self.file("tool.sh", "#!/bin/sh\n")
@@ -110,6 +119,18 @@ class Download(TempCase):
         with web({"https://dl/app.deb": Reply(b"new")}):
             self.assertIsNone(download.fetch(download.Remote("https://dl/app.deb"), self.dir, cancelled=lambda: True))
         self.assertEqual(set(self.dir.iterdir()), before)
+
+    def test_unreachable_checksum_is_reported(self):
+        def fetch(pages, **options):
+            with web({"https://dl/a.deb": Reply(b"new"), **pages}):
+                remote = download.Remote("https://dl/a.deb", "a.deb", **options)
+                download.fetch(remote, self.dir)
+            return remote.verified, bool(remote.warning)
+        source, sums = {"repo": "o/app"}, "https://dl/SHA256SUMS"
+        good = f"{hashlib.sha256(b'new').hexdigest()}  a.deb".encode()
+        self.assertEqual(fetch({}, sums=[sums], source=source), ("Not checked: no checksum was found for it", True))
+        self.assertEqual(fetch({sums: good}, sums=[sums], source=source), ("Matches the published checksum", False))
+        self.assertFalse(fetch({}, beside={".sha256": "https://dl/a.deb.sha256"})[1])  # only a guess for a plain link
 
     def test_web_pages_and_plain_http_are_refused(self):
         with web({"https://a/b": Reply(b"<html>", Content_Type="text/html")}):
@@ -196,6 +217,24 @@ class Batches(TempCase):
             codes.append(1 if plan.skip(log, codes) else subprocess.run(step).returncode)
         self.assertEqual(plan.failed(log, codes), {2, 3})
 
+    def test_warnings_of_every_file_are_kept(self):
+        plan = self.plan()
+        plan.items[0][0].warnings.append("Built for arm.")
+        plan.items[1][0].installed, plan.items[1][0].version, plan.items[1][1].action = "2.0", "1.0", "Downgrade"
+        with mock.patch.object(batch, "simulate_apt", return_value=("", [], ["libx"])):
+            self.assertEqual(plan.warnings(), ["a b.deb: Built for arm.",
+                                               "c.deb: this replaces the installed 2.0 with the older 1.0.",
+                                               "Installing these REMOVES: libx"])
+
+    @unittest.skipUnless(shutil.which("apt-get"), "needs apt")
+    def test_apt_trial_run_can_be_skipped(self):
+        path = self.deb()
+        with mock.patch.object(detect, "simulate_apt", return_value=("", [], [])) as trial:
+            detect.inspect(path, simulate=False)
+            trial.assert_not_called()
+            detect.inspect(path)
+            trial.assert_called_once()
+
     def test_scripts_are_left_out(self):
         script = detect.inspect(self.file("a.sh", "#!/bin/sh\n"))
         self.assertIsNone(batch.recommended(methods.methods_for(script)))
@@ -205,6 +244,19 @@ class Apps(TempCase):
     def test_target_of_every_removal(self):
         for source in apps.SOURCES:
             self.assertEqual(apps.target(apps.removal(source, "demo")), (source, "demo"))
+
+    def test_rpm_owners_are_asked_for_in_one_call(self):
+        paths = [self.file(f"{n}.desktop", "[Desktop Entry]\nType=Application\nName=A\nExec=a\n") for n in ("a", "bb", "ccc")]
+        answers = "one\nfile x is not owned by any package\nthree\n"
+        for text, single_calls in ((answers, 0), (answers + "extra\n", 3)):
+            with mock.patch.object(apps, "Path", lambda p: self.dir if p == "/usr/share/applications" else Path(p)), \
+                    mock.patch.object(apps.shutil, "which", lambda t: t if t == "rpm" else None), \
+                    mock.patch.object(apps, "output_even_if_partial", return_value=text) as together, \
+                    mock.patch.object(apps, "output", return_value="solo") as single:
+                found = [a.target[1] for a in apps.packaged()]
+            together.assert_called_once_with("rpm", "-qf", "--qf", "%{NAME}\n", *map(str, paths))
+            self.assertEqual(sum(c.args[1] == "-qf" for c in single.call_args_list), single_calls)
+            self.assertEqual(found, ["solo"] if single_calls else ["one", "three"])
 
     def test_leftovers_need_the_exact_name(self):
         for name in (".config/Demo-App", ".cache/demo-app", ".config/demo", ".local/share/applications", ".demoapp"):
@@ -234,6 +286,21 @@ class Sandbox(TempCase):
         self.assertIn("blocked", out)
         self.assertIn("readonly", out)
         self.assertNotIn("hidden", out.replace(str(secret), ""))
+
+
+class SandboxCommand(TempCase):
+    def test_opt_is_only_shared_when_it_is_a_real_folder(self):
+        (self.dir / "real/opt").mkdir(parents=True)
+        (self.dir / "fake").mkdir()
+        (self.dir / "fake/opt").symlink_to(self.home)
+        for name, shared in (("real", True), ("fake", False)):
+            self.assertEqual("/opt" in userinstall.sandbox_command(self.dir / name, "app"), shared, name)
+
+
+class Desktop(unittest.TestCase):
+    def test_file_managers_send_all_files_at_once(self):
+        entry = Path(__file__).parent.parent / "packaging/deb/org.linuxappinstaller.App.desktop"
+        self.assertIn("Exec=linux-app-installer %F\n", entry.read_text())
 
 
 class AppImageInfo(TempCase):

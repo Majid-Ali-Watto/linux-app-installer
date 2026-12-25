@@ -35,5 +35,19 @@ def add(name, method, source=None):
         save([record] + [r for r in load() if target(r["undo"]) != target(method.undo)])
 
 
+def prefer(choices, record):
+    """Recommend the method that replaces the installed copy; False when none of them does."""
+    same = [m for m in choices if m.undo and not m.blocked and target(m.undo) == target(record["undo"])]
+    if not same:
+        return False
+    best = next((m for m in same if m.title == record["method"]), same[0])
+    for method in choices:
+        method.recommended = method is best
+    best.action = "Update"
+    best.about = f"This is how it is installed now. {best.about}"
+    choices.sort(key=lambda m: (bool(m.blocked), not m.recommended))
+    return True
+
+
 def discard(removed):
     save([r for r in load() if target(r["undo"]) != tuple(removed)])

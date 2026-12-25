@@ -4,6 +4,7 @@ import re
 import shlex
 import signal
 import subprocess
+import threading
 from pathlib import Path
 
 from . import failures, methods
@@ -11,12 +12,17 @@ from .ui import GLib, Gtk, in_background, page, text_view, vbox
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 REFUSED = (126, 127)  # pkexec: the password prompt was closed, or access was denied
+FLUSH_MS = 50  # log lines are shown in groups, so a chatty build cannot freeze the window
 ENGLISH = {"LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "LANGUAGE": ""}  # so failures.py can recognise the messages
 
 
 class RunPage:
-    def __init__(self, window, title, steps, on_success=None, batch=None, back="Try Another Way"):
+    """session: the steps end in an app the user closes when done, so stopping it is not a failure."""
+
+    def __init__(self, window, title, steps, on_success=None, batch=None, back="Try Another Way", session=False):
         self.window, self.steps, self.on_success, self.batch, self.back = window, steps, on_success, batch, back
+        self.title, self.session = title, session
+        self.pending, self.lock = [], threading.Lock()
         self.view = text_view()
         self.scroll = Gtk.ScrolledWindow(child=self.view, vexpand=True, css_classes=["card"])
         self.spinner = Gtk.Spinner(spinning=True)
@@ -33,19 +39,24 @@ class RunPage:
         self.start()
 
     def start(self, repair=()):
-        root = any("pkexec" in s or "--system" in s for s in (*repair, *self.steps))
         self.window.running = self
+        self.stoppable = False
         self.cancelled, self.refused, self.process, self.log = False, False, None, []
         self.page.set_can_pop(False)
         self.spinner.set_visible(True)
         self.icon.set_visible(False)
         self.icon.set_css_classes([])
-        self.status.set_label("Working… enter your password if asked." if root else "Working…")
         self.clear(self.buttons)
         self.clear(self.notes)
-        if not root:  # a root process cannot be stopped from here
-            self.add_button("Cancel", self.cancel)
+        self.stop_button = self.add_button("Stop" if self.session else "Cancel", self.cancel)
+        self.step_started(any("pkexec" in s or "--system" in s for s in [*repair, *self.steps][:1]))
         in_background(lambda: self.work(repair), self.done)
+
+    def step_started(self, root):
+        """A root process cannot be stopped from here, so there is no button for it."""
+        self.stop_button.set_visible(not root)
+        self.status.set_label("Working… enter your password if asked." if root else
+                              "Running… close the app, or press Stop, when you are done." if self.session else "Working…")
 
     @staticmethod
     def clear(box):
@@ -56,12 +67,20 @@ class RunPage:
         button = Gtk.Button(label=label, css_classes=["suggested-action"] if suggested else [])
         button.connect("clicked", lambda _b: action())
         self.buttons.append(button)
+        return button
 
     def write(self, text):
         self.log.append(text)
-        GLib.idle_add(self.show, text)
+        with self.lock:
+            self.pending.append(text)
+            if len(self.pending) == 1:
+                GLib.timeout_add(FLUSH_MS, self.flush)
 
-    def show(self, text):
+    def flush(self):
+        with self.lock:
+            text, self.pending = "".join(self.pending), []
+        if not text:
+            return
         buffer = self.view.get_buffer()
         buffer.insert(buffer.get_end_iter(), text)
         adjustment = self.scroll.get_vadjustment()
@@ -92,6 +111,11 @@ class RunPage:
             return 1
 
     def run_command(self, step):
+        if self.cancelled:
+            return 1
+        root = "pkexec" in step or "--system" in step
+        self.stoppable = not root
+        GLib.idle_add(self.step_started, root)
         env = {**os.environ, **(ENGLISH if step[0] == "pkexec" else {})}
         self.process = subprocess.Popen(step, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
@@ -104,10 +128,15 @@ class RunPage:
 
     def cancel(self):
         self.cancelled = True
-        if self.process and self.process.poll() is None:
+        if self.stoppable and self.process and self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGTERM)
 
     def done(self, codes, error):
+        self.flush()
+        self.finish(codes, error)
+        self.window.task_done(self.title, "" if self.cancelled else self.status.get_label())
+
+    def finish(self, codes, error):
         self.window.running = None
         self.page.set_can_pop(True)
         self.spinner.set_visible(False)
@@ -119,13 +148,13 @@ class RunPage:
         failed = self.batch.failed(log, codes) if self.batch else set()
         if self.batch and self.on_success:
             self.on_success(self, failed)  # those that worked are recorded even when others failed
-        if self.cancelled:
+        if self.cancelled and not self.session:
             return self.failed("Cancelled", None)
-        if not any(codes) and not failed:
+        if self.cancelled or not any(codes) and not failed:
             self.icon.set_from_icon_name("object-select-symbolic")
             self.icon.add_css_class("success")
-            self.status.set_label("Finished")
-            if self.on_success and not self.batch:
+            self.status.set_label("Stopped" if self.cancelled else "Finished")
+            if self.on_success and not self.batch and not self.cancelled:
                 self.on_success(self)
             self.add_button("Done", lambda: self.window.nav.pop_to_tag("home"))
             return None

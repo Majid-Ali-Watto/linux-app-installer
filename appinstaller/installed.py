@@ -19,6 +19,10 @@ class InstalledTab(Adw.Bin):
         self.window = window
         self.updates, self.checked = {}, False      # target -> Remote
         self.rows = []
+        self.search = Gtk.SearchEntry(placeholder_text="Search your apps")
+        self.search.connect("search-changed", lambda _e: self.filter())
+        self.lists = vbox()
+        self.page = clamp(vbox(self.search, self.lists))  # kept on a refresh, with the search and scroll position
         self.set_child(Gtk.Spinner(spinning=True))
         self.refresh()
 
@@ -41,20 +45,22 @@ class InstalledTab(Adw.Bin):
         mine, others = result
         self.records = [record for record, _ in mine]
         self.rows = []
-        search = Gtk.SearchEntry(placeholder_text="Search your apps")
-        search.connect("search-changed", lambda e: self.filter(e.get_text()))
-        groups = [search]
+        while old := self.lists.get_first_child():
+            self.lists.remove(old)
         if mine:
             group = Adw.PreferencesGroup(title="Installed with this app")
             if any(r.get("source") for r in self.records):
                 group.set_header_suffix(button("Check for Updates", lambda: self.check_updates(True), "flat"))
             for record, app in mine:
                 group.add(self.row(app, f"{record['method']} · {record['date']}", record))
-            groups.append(group)
+            self.lists.append(group)
         group = Adw.PreferencesGroup(title="Other apps on this computer")
         for app in others:
             group.add(self.row(app, f"{apps.SOURCES[app.target[0]]} · {app.version}".rstrip(" ·")))
-        self.set_child(clamp(vbox(*groups, group)))
+        self.lists.append(group)
+        self.filter()
+        if self.get_child() is not self.page:
+            self.set_child(self.page)
 
     def row(self, app, subtitle, record=None):
         name = app.name if app.launcher or not record else record["name"]
@@ -67,16 +73,18 @@ class InstalledTab(Adw.Bin):
         row.add_prefix(image)
         remote = self.updates.get(app.target)
         if remote:
-            row.add_suffix(button("Update", lambda: self.window.download(remote), "suggested-action"))
+            row.add_suffix(button("Update", lambda: self.window.download(remote, record), "suggested-action",
+                                  speak=f"Update {name}"))
         if app.launcher:
-            row.add_suffix(button("Open", lambda: open_app(app.launcher), "flat"))
+            row.add_suffix(button("Open", lambda: open_app(app.launcher), "flat", speak=f"Open {name}"))
         row.add_suffix(icon_button("user-trash-symbolic", f"Remove {name}", lambda: self.ask_remove(app, name)))
         self.rows.append((f"{name} {app.target[1]}".lower(), row))
         return row
 
-    def filter(self, text):
+    def filter(self):
+        wanted = self.search.get_text().strip().lower()
         for words, row in self.rows:
-            row.set_visible(text.strip().lower() in words)
+            row.set_visible(wanted in words)
 
     def check_updates(self, asked=False):
         """Automatically once, when the tab is first opened, and whenever the user asks."""
@@ -134,7 +142,8 @@ class InstalledTab(Adw.Bin):
                                      description="Keep these if you plan to install the app again.")
         for folder in folders:
             row = Adw.ActionRow(title=esc(str(folder).replace(str(Path.home()), "~", 1)))
-            row.add_suffix(button("Move to Trash", lambda f=folder, r=row: self.trash(f, r)))
+            row.add_suffix(button("Move to Trash", lambda f=folder, r=row: self.trash(f, r),
+                                  speak=f"Move {folder.name} to the trash"))
             group.add(row)
         return group
 

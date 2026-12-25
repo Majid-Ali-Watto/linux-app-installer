@@ -5,7 +5,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402, F401 (shared with the pages)
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango  # noqa: E402, F401 (shared with the pages)
 
 CSS = """
 .drop-zone { border: 2px dashed alpha(currentColor, 0.25); border-radius: 18px; padding: 36px 24px; }
@@ -50,8 +50,15 @@ def page(title, content, header=None):
     return Adw.NavigationPage(title=title or " ", child=view)
 
 
-def button(label, on_click, *classes, **properties):
+def spoken(widget, text):
+    """The name screen readers use, for buttons whose label repeats on every row."""
+    widget.update_property([Gtk.AccessibleProperty.LABEL], [text])
+
+
+def button(label, on_click, *classes, speak="", **properties):
     widget = Gtk.Button(label=label, valign=Gtk.Align.CENTER, css_classes=list(classes), **properties)
+    if speak:
+        spoken(widget, speak)
     widget.connect("clicked", lambda _b: on_click())
     return widget
 

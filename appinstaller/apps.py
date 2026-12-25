@@ -117,8 +117,11 @@ def packaged():
         versions = output("dpkg-query", "-W", "-f=${Package} ${Version}\n")
     elif shutil.which("rpm"):
         source = "rpm"
-        for path in paths:
-            owners.setdefault(output("rpm", "-qf", "--qf", "%{NAME}", path), path)
+        names = output_even_if_partial("rpm", "-qf", "--qf", "%{NAME}\n", *paths).splitlines()
+        if len(names) != len(paths):  # a file with several owners has several lines, so ask one by one
+            names = [output("rpm", "-qf", "--qf", "%{NAME}", path) for path in paths]
+        for name, path in zip(names, paths):
+            owners.setdefault("" if " " in name else name, path)  # "file ... is not owned by any package"
         versions = output("rpm", "-qa", "--qf", "%{NAME} %{VERSION}\n")
     else:
         return []

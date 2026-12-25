@@ -46,12 +46,16 @@ class Package:
         return slugify(self.name if self.kind in ("deb", "rpm") else self.path.name)
 
 
-def output(*command, timeout=60):
-    """Command output, or '' when it is missing or fails."""
+def output(*command, timeout=60, strict=False):
+    """Command output, or '' when it is missing or fails; strict raises the error instead."""
     try:
         done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
+        if strict:
+            raise
         return ""
+    if strict:
+        done.check_returncode()
     return done.stdout if done.returncode == 0 else ""
 
 
@@ -173,7 +177,8 @@ def human_size(size):
     return f"{size:.1f} GB"
 
 
-def inspect(path, source=None):
+def inspect(path, source=None, simulate=True):
+    """simulate=False skips the slow APT trial run, for a batch that does one for all its files."""
     path = Path(path).expanduser().resolve()
     if path.is_dir():
         raise Unsupported("This is a folder. Choose the package file inside it.")
@@ -187,7 +192,7 @@ def inspect(path, source=None):
     pkg.facts = [("File", str(path)), ("Type", KINDS[kind]), ("Size", human_size(path.stat().st_size))]
     if head.startswith(b"\x7fELF"):
         check_machine(pkg, int.from_bytes(head[18:20], "little"))
-    {"deb": read_deb, "rpm": read_rpm, "snap": read_snap}.get(kind, lambda p: None)(pkg)
+    {"deb": lambda p: read_deb(p, simulate), "rpm": read_rpm, "snap": read_snap}.get(kind, lambda p: None)(pkg)
     if kind == "flatpak":
         match = re.search(rb"app/([\w.-]+)/\w+/[\w.-]+", head)
         pkg.name = match.group(1).decode() if match else pkg.name
@@ -215,7 +220,7 @@ def check_machine(pkg, machine):
         pkg.warnings.append(f"Built for {arch}, but this computer is {host}. It will not run here.")
 
 
-def read_deb(pkg):
+def read_deb(pkg, simulate=True):
     text = output("dpkg-deb", "-f", str(pkg.path))
     if not text:
         if shutil.which("dpkg-deb"):
@@ -239,7 +244,7 @@ def read_deb(pkg):
             if subprocess.run(["dpkg", "--compare-versions", pkg.version, operator, current]).returncode == 0:
                 pkg.order = order
         pkg.facts.append(("Installed now", f"{current} (this file is {'the same' if pkg.order == 'same' else pkg.order})"))
-    problem, extra, removed = simulate_apt([str(pkg.path)])
+    problem, extra, removed = simulate_apt([str(pkg.path)]) if simulate else ("", [], [])
     if problem:
         pkg.warnings.append(problem)
     extra = [p for p in extra if p != pkg.name]

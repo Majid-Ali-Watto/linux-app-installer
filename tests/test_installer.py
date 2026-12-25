@@ -1,9 +1,11 @@
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -196,7 +198,77 @@ class UserInstall(TempCase):
         self.assertFalse((self.home / ".local/opt/docs").exists())
 
 
+    def test_links_in_an_archive_cannot_reach_other_files(self):
+        mine = self.file("my home/.bashrc", "mine")
+        self.program("tool/tool")
+        self.file("tool/icon.svg", "<svg/>")
+        for name in ("app-icon.svg", userinstall.MARKER):
+            (self.dir / "tool" / name).symlink_to(mine)
+        before = mine.stat().st_mtime_ns
+        self.helper("install", "archive", self.tar("tool.tar.gz", "tool"), "tool")
+        self.assertEqual((mine.read_text(), mine.stat().st_mtime_ns), ("mine", before))
+        self.assertEqual((self.home / ".local/opt/tool/app-icon.svg").read_text(), "<svg/>")
+
+    def test_icon_that_links_to_a_private_file_is_not_copied(self):
+        secret = self.file("my home/secret", "hidden")
+        self.program("tool/tool")
+        (self.dir / "tool/icon.png").symlink_to(secret)
+        self.helper("install", "archive", self.tar("tool.tar.gz", "tool"), "tool")
+        self.assertFalse((self.home / ".local/opt/tool/app-icon.png").exists())
+
+    def test_extra_programs_do_not_hide_system_commands(self):
+        for name in ("kit", "ls", "kit-helper"):
+            self.program(f"kit-1.0/bin/{name}")
+        out = self.helper("install", "archive", self.tar("kit-1.0.tar.gz", "kit-1.0"), "kit")
+        self.assertEqual({p.name for p in (self.home / ".local/bin").iterdir()}, {"kit", "kit-helper"})
+        self.assertRegex(out, "No terminal command ls was added, because it would hide /.*/ls")
+
+    def test_app_named_like_a_system_command_says_so(self):
+        out = self.helper("install", "binary", self.program("ls"), "ls")
+        self.assertTrue((self.home / ".local/bin/ls").is_symlink())
+        self.assertIn("instead of", out)
+
+    @unittest.skipUnless(shutil.which("make"), "needs make")
+    def test_cancel_leaves_no_unpacked_copy(self):
+        self.file("slow-1.0/Makefile", "all:\n\ttouch started\n\tsleep 30\n")
+        command = [*methods.HELPER, "build", str(self.tar("slow-1.0.tar.gz", "slow-1.0")), "slow"]
+        process = subprocess.Popen(command, env={**os.environ, "HOME": str(self.home)}, start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cache = self.home / ".cache/linux-app-installer"
+        end = time.time() + 15
+        while not list(cache.glob("tmp*/src/*/started")) and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(list(cache.iterdir()))
+        os.killpg(process.pid, signal.SIGTERM)
+        process.wait(10)
+        self.assertEqual(list(cache.iterdir()), [])
+
+    def test_old_unpacked_copies_are_cleared(self):
+        old, new = self.dir / "tmpold", self.dir / "tmpnew"
+        for folder in (old, new):
+            (folder / "app").mkdir(parents=True)
+        os.utime(old, (0, 0))
+        with mock.patch.object(userinstall, "CACHE", self.dir):
+            userinstall.clear_old_cache()
+        self.assertEqual((old.exists(), new.exists()), (False, True))
+
+
 class Stores(unittest.TestCase):
+    def test_a_store_that_fails_is_named(self):
+        def answer(*command, **_options):
+            if command[0] == "snap":
+                raise subprocess.CalledProcessError(1, command)
+            return "vlc - media player\n"
+        with mock.patch.object(stores, "output", answer), \
+                mock.patch.object(stores.shutil, "which", lambda t: t if t != "flatpak" else None):
+            found, silent = stores.search("vlc")
+        self.assertEqual(([m.title for m in found], silent), (["APT: vlc"], ["Snap"]))
+
+    def test_strict_output_raises(self):
+        self.assertEqual(detect.output("false"), "")
+        with self.assertRaises(subprocess.CalledProcessError):
+            detect.output("false", strict=True)
+
     def test_best_match_first(self):
         text = "gem-plugin-vlc - x\nvlc-bin - y\nvlc - media player\n"
         with mock.patch.object(stores, "output", return_value=text):
@@ -221,6 +293,17 @@ class History(TempCase):
             self.assertEqual(len(history.load()), 1)
             history.discard(("files", "demo"))
             self.assertEqual(history.load(), [])
+
+    def test_update_prefers_the_method_used_before(self):
+        pkg = detect.Package(self.dir / "tool-2.0.tar.gz", "archive", "tool")
+        with mock.patch.object(methods, "sandbox_problem", return_value=""):
+            choices = methods.for_archive(pkg)
+        record = {"method": "For all users", "undo": [*methods.HELPER, "remove", "tool", "--system"]}
+        self.assertTrue(history.prefer(choices, record))
+        self.assertEqual((choices[0].title, choices[0].action), ("For all users", "Update"))
+        self.assertEqual([m.recommended for m in choices].count(True), 1)
+        record["undo"] = [*methods.HELPER, "remove", "other"]
+        self.assertFalse(history.prefer(choices, record))
 
 
 if __name__ == "__main__":

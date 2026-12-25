@@ -36,13 +36,14 @@ Give it any of these:
 | Arch packages | pacman, on Arch-based systems |
 
 - **Nothing hidden:** open a method to see its commands, or where its files will go. *Look Inside* shows a package's files and the scripts it runs as administrator.
-- **Checked downloads:** files are compared with the checksum their publisher lists on GitHub or in a file beside them, and with GPG signatures when you have the key. You can also paste a checksum. A file that fails is not installed.
+- **Checked downloads:** files are compared with the checksum their publisher lists on GitHub or in a file beside them, and with GPG signatures when you have the key. You can also paste a checksum. A file that fails is not installed, and the page says when a download could not be checked.
 - **Sandbox:** try an AppImage, program, archive or `.deb` without installing it and without giving it access to your files. Some systems, such as Ubuntu 24.04, do not allow this by default.
 - **Help when it fails:** common errors, such as a busy package manager, a full disk or a missing library, are explained, often with a button that repairs them.
 - **Warnings first:** wrong architecture, missing dependencies, packages that would be removed, and AppImages that need FUSE 2.
 - **Missing tools:** if a method needs a tool you don't have, it is installed first when your package manager offers it.
 - **All your apps in one place:** the Installed tab opens and removes APT, RPM, Snap, Flatpak and unpacked apps, and offers to move leftover settings to the trash. Docker images and anything a script or installer program set up are not listed.
-- **Updates:** for apps installed from a link, and AppImages that name their GitHub project, the Installed tab shows when a newer version is out. It asks the download server once, when you first open the tab.
+- **Updates:** for apps installed from a link, and AppImages that name their GitHub project, the Installed tab shows when a newer version is out. It asks the download server once, when you first open the tab. An update is offered the way the app was installed.
+- **Shortcuts:** Ctrl+O chooses files, Ctrl+L goes to the text field, Ctrl+F searches your apps and Ctrl+W closes the window.
 
 ## Install
 
@@ -73,7 +74,7 @@ System packages are handled by your package manager. Everything else gets one fo
 | Menu entry | `~/.local/share/applications` | `/usr/local/share/applications` |
 | Terminal command | `~/.local/bin` | `/usr/local/bin` |
 
-Existing folders and commands that this app did not create are never overwritten.
+Existing folders and commands that this app did not create are never overwritten. Extra programs inside an archive get no terminal command when it would hide a system command such as `python3`.
 
 ## Safety
 
@@ -86,7 +87,7 @@ Every change is tested on GitHub with real installs and removals of `.deb`, RPM 
 ## Development
 
 ```bash
-make test   # unit tests; nothing is installed on your system
+make test   # unit tests; nothing is installed on your system (window tests need GTK 4 and a display)
 make deb    # build dist/linux-app-installer_<version>_all.deb
 ```
 

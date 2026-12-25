@@ -2,7 +2,7 @@
 Type=Application
 Name=Linux App Installer
 Comment=Install .deb, AppImage, Snap, Flatpak and other Linux software files
-Exec=linux-app-installer %f
+Exec=linux-app-installer %F
 Icon=org.linuxappinstaller.App
 Terminal=false
 Categories=System;PackageManager;

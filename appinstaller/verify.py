@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 HEX = r"[0-9a-fA-F]{64}(?:[0-9a-fA-F]{64})?"
-SUMS_FILE = re.compile(r"(sha(256|512)(sums?)?|checksums?)([-_.]\w+)*$", re.I)
+SUMS_FILE = re.compile(r"(sha(256|512)(sums?)?|checksums?)([-_.][\w.-]*)?$", re.I)
 
 
 def digest(path, algorithm="sha256"):
@@ -24,9 +24,9 @@ def _slow(f, algorithm):  # Python 3.10
 def find_sum(text, name, only_file=False):
     """The checksum listed for `name`; with only_file, a single entry counts whatever its name is."""
     found = []
-    for line in text.splitlines():
-        match = re.match(rf"\\?({HEX})(?:\s+\*?(.+?))?\s*$", line)
-        bsd = re.match(rf"SHA\d+ \((.+)\) = ({HEX})\s*$", line)
+    for line in map(str.rstrip, text.splitlines()):  # stripped here: "\s*$" is very slow on crafted lines
+        match = re.match(rf"\\?({HEX})(?:\s+\*?(.+))?$", line)
+        bsd = re.match(rf"SHA\d+ \((.+)\) = ({HEX})$", line)
         if match:
             found.append((Path(match.group(2) or "").name, match.group(1).lower()))
         elif bsd:

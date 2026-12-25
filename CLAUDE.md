@@ -35,6 +35,9 @@ GTK 4 / libadwaita desktop app in plain Python (standard library + PyGObject, no
 - Keep it working on Ubuntu 24.04 (GTK 4.14, libadwaita 1.5): no `Adw.Spinner`, no CSS `var()`.
 - Escape text with `esc()` in Adw titles and subtitles; they are parsed as markup.
 - Leftover settings go to the trash, never deleted, and only folders that match the app's name exactly.
+- Files inside a package are untrusted: a symlink may point anywhere, so check `resolve()` before reading and use `os.replace()` to write.
+- Errors go to `window.problem()` (a dialog); toasts cut long text and disappear.
+- Buttons repeated on every row pass `speak=` to `button()`, for screen readers.
 - Slow work goes through `in_background()`; only touch widgets in its callback or `GLib.idle_add`.
 
 ## Adding a file type
@@ -43,7 +46,7 @@ Add it to `KINDS` and `identify()` in `detect.py`, add a builder to `BUILDERS`, 
 
 ## Testing
 
-Unit tests use a temporary home folder. `tests/ui_smoke.py` (drives the window) and `tests/real_installs.py` install real software: run them in a container, never on the host. CI runs both on every push; Snap, Flatpak, Docker and disk images are only covered there.
+Unit tests use a temporary home folder. `tests/test_window.py` builds the window without showing it and is skipped without a display. `tests/ui_smoke.py` (drives the window) and `tests/real_installs.py` install real software: run them in a container, never on the host. CI runs both on every push; Snap, Flatpak, Docker and disk images are only covered there.
 
 ## Releasing
 
